@@ -37,6 +37,17 @@ const sendFCM = async (fcmToken, data) => {
 };
 
 // ─────────────────────────────────────────────
+// Helper: sanity-check an FCM registration token.
+// Real tokens are long base64url-ish strings (~150 chars, may contain ':').
+// Used by both the manual shopkeeper fallback and the heartbeat self-heal.
+// ─────────────────────────────────────────────
+const isValidFcmToken = (value) => {
+    if (typeof value !== 'string') return false;
+    const token = value.trim();
+    return token.length >= 50 && token.length <= 4096 && /^[A-Za-z0-9_\-:.]+$/.test(token);
+};
+
+// ─────────────────────────────────────────────
 // Helper: generate EMI schedule for a device
 // Returns array of EmiPayment docs (not yet saved)
 // ─────────────────────────────────────────────
@@ -303,7 +314,7 @@ router.get('/', protect, async (req, res) => {
             ];
         }
 
-        const baseFields = 'status imei imei2 brand model platform customerName phoneNumber cnic profilePicture cnicProofImage productName totalPrice downPayment balance emiTenure emiAmount emiStartDate guarantor registeredAt smsCodes controls appRestrictions location geofence locationHistory lastSeen lastCommand lastCommandSentAt lastCommandAckAt';
+        const baseFields = 'status imei imei2 brand model platform customerName phoneNumber cnic profilePicture cnicProofImage productName totalPrice downPayment balance emiTenure emiAmount emiStartDate guarantor registeredAt smsCodes controls appRestrictions location geofence locationHistory lastSeen lastCommand lastCommandSentAt lastCommandAckAt fcmToken';
 
         let finder = Device.find(query).sort({ registeredAt: -1 });
         if (isAdmin) {
@@ -315,7 +326,21 @@ router.get('/', protect, async (req, res) => {
 
         const devices = await finder;
 
-        res.json({ success: true, count: devices.length, data: devices });
+        // Never ship raw push tokens to the client — the control panel only needs
+        // to know whether a token exists (and a masked hint) so it can offer the
+        // manual "Add Token" fallback when the device never synced one.
+        const data = devices.map(d => {
+            const obj = d.toObject();
+            const token = (obj.fcmToken || '').trim();
+            obj.hasFcmToken = token.length > 0;
+            obj.fcmTokenMasked = token
+                ? `${token.slice(0, 8)}…${token.slice(-6)}`
+                : null;
+            delete obj.fcmToken;
+            return obj;
+        });
+
+        res.json({ success: true, count: data.length, data });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, message: 'Server error' });
@@ -1153,6 +1178,72 @@ router.post('/update-shopkeeper-token', protect, async (req, res) => {
     }
 });
 
+// POST /api/devices/:imei/fcm-token
+// Body: { fcmToken }
+// Manual fallback for phones whose automatic token sync never reached the server
+// (Play Services late, app never opened after provisioning, OEM killed the job).
+// The shopkeeper copies the token shown on the customer app's "Device Token"
+// row and pastes it here; we store it and send a test push to prove delivery.
+router.post('/:imei/fcm-token', protect, async (req, res) => {
+    try {
+        const imei = req.params.imei;
+        const fcmToken = typeof req.body.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
+
+        if (!isValidFcmToken(fcmToken)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid FCM token. Paste the full token shown on the customer app (50+ characters).'
+            });
+        }
+
+        const query = { imei };
+        if (req.user.role !== 'admin') query.shopkeeper = req.user._id;
+
+        const device = await Device.findOne(query);
+        if (!device) return res.status(404).json({ success: false, message: 'Device not found' });
+
+        const previousToken = device.fcmToken;
+        device.fcmToken = fcmToken;
+        await device.save();
+
+        // Verification push — a wrong/stale token fails here with
+        // 'messaging/registration-token-not-registered'.
+        let delivered = false;
+        let failure = null;
+        try {
+            await admin.messaging().send({
+                token: fcmToken,
+                data: { type: 'TOKEN_VERIFY', imei },
+                android: { priority: 'high', ttl: 600000 }
+            });
+            delivered = true;
+        } catch (err) {
+            failure = err.code || err.message;
+            console.error('[FCM] Manual token verification failed:', failure);
+        }
+
+        logActivity({
+            imei: device.imei,
+            shopkeeperId: device.shopkeeper,
+            action: 'fcm_token_update',
+            details: `${previousToken ? 'FCM token replaced' : 'FCM token added'} manually`
+                + (delivered ? ' (verified)' : ` (verification failed: ${failure})`),
+            performedBy: 'shopkeeper'
+        });
+
+        res.json({
+            success: true,
+            delivered,
+            message: delivered
+                ? 'Token saved and verified — this phone received the test push.'
+                : `Token saved, but the test push failed (${failure}). Ask the customer to open the app so it re-syncs.`
+        });
+    } catch (err) {
+        console.error('Manual FCM token error:', err);
+        res.status(500).json({ success: false, message: 'Server error' });
+    }
+});
+
 // POST /api/devices/:imei/sim-changed
 // Body: { iccid, phoneNumber }
 router.post('/:imei/sim-changed', async (req, res) => {
@@ -1345,6 +1436,13 @@ router.post('/:imei/heartbeat', async (req, res) => {
         // so shopkeeper always sees the real device state.
         if (req.body && req.body.status && ['Locked', 'Unlocked'].includes(req.body.status)) {
             update.status = req.body.status;
+        }
+
+        // Self-heal the push token: the device attaches its current FCM token to
+        // every heartbeat (every 2h + on reconnect). If the one-shot sync after
+        // provisioning was missed, the token lands here without any manual step.
+        if (req.body && isValidFcmToken(req.body.fcmToken)) {
+            update.fcmToken = req.body.fcmToken.trim();
         }
 
         const device = await Device.findOneAndUpdate(
