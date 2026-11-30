@@ -48,6 +48,30 @@ const isValidFcmToken = (value) => {
 };
 
 // ─────────────────────────────────────────────
+// Helper: look a device up by the IMEI the PHONE reports.
+// The phone always sends a clean IMEI string, but the shopkeeper may have typed
+// the IMEI with a trailing space or saved slot-2 as the main IMEI. An exact
+// match then fails forever and every device-facing call 404s — which is the
+// number one cause of an fcmToken that stays NULL no matter how often the app
+// retries. Match both slots and ignore surrounding whitespace.
+// ─────────────────────────────────────────────
+const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const findDeviceByImei = async (rawImei, projection) => {
+    const clean = String(rawImei || '').trim();
+    if (!clean) return null;
+    const withProjection = (q) => (projection ? q.select(projection) : q);
+
+    // Fast path — exact hit on either SIM slot (indexed).
+    const exact = await withProjection(Device.findOne({ $or: [{ imei: clean }, { imei2: clean }] }));
+    if (exact) return exact;
+
+    // Slow path — only for rows saved with stray whitespace before this fix.
+    const loose = new RegExp(`^\\s*${escapeRegex(clean)}\\s*$`);
+    return withProjection(Device.findOne({ $or: [{ imei: loose }, { imei2: loose }] }));
+};
+
+// ─────────────────────────────────────────────
 // Helper: generate EMI schedule for a device
 // Returns array of EmiPayment docs (not yet saved)
 // ─────────────────────────────────────────────
@@ -89,19 +113,27 @@ const generateSmsCodes = (imei) => {
 router.post('/register', protect, async (req, res) => {
     try {
         const {
-            imei, imei2, brand, model, androidVersion, platform,
+            brand, model, androidVersion, platform,
             customerName, cnic, phoneNumber, profilePicture, cnicProofImage,
             productName, totalPrice, downPayment, balance,
             emiTenure, emiStartDate, emiAmount,
             guarantor, contactPhone
         } = req.body;
 
+        // Store the IMEI exactly as the phone will report it — a stray space or
+        // a pasted newline here makes every later device call 404 (and leaves
+        // fcmToken permanently NULL), so normalise on the way in.
+        const imei = String(req.body.imei || '').trim();
+        const imei2 = String(req.body.imei2 || '').trim();
+
         if (!imei || !customerName || !cnic || !phoneNumber) {
             return res.status(400).json({ success: false, message: 'imei, customerName, cnic and phoneNumber are required' });
         }
 
-        // Check duplicate
-        const existing = await Device.findOne({ imei });
+        // Check duplicate (either SIM slot identifies the same handset)
+        const existing = await Device.findOne({
+            $or: [{ imei }, { imei2: imei }, ...(imei2 ? [{ imei: imei2 }, { imei2 }] : [])]
+        });
         if (existing) {
             return res.status(400).json({ success: false, message: 'Device with this IMEI is already registered' });
         }
@@ -1055,7 +1087,8 @@ router.post('/:imei/location', async (req, res) => {
         const { lat, lng } = req.body;
         const imei = req.params.imei;
 
-        const device = await Device.findOne({ imei }).populate('shopkeeper');
+        const device = await findDeviceByImei(imei);
+        if (device) await device.populate('shopkeeper');
         if (!device) return res.status(404).json({ success: false, message: 'Device not found' });
 
         const now = new Date();
@@ -1143,9 +1176,15 @@ router.get('/:imei/location-history', protect, async (req, res) => {
 });
 
 // POST /api/devices/update-token
+// Body: { imei, fcmToken }
+// Called by the customer app on every token refresh + heartbeat. Returns a
+// machine-readable `code` on failure so the app can tell "server rejected the
+// token" apart from "this IMEI is not registered" instead of retrying blind.
 router.post('/update-token', async (req, res) => {
     try {
-        const { imei, fcmToken, isShopkeeper } = req.body;
+        const { isShopkeeper } = req.body;
+        const imei = String(req.body.imei || '').trim();
+        const fcmToken = typeof req.body.fcmToken === 'string' ? req.body.fcmToken.trim() : '';
 
         if (isShopkeeper) {
             // If the user is logged in, use their ID from the request or provide it in body if unauth (risky)
@@ -1154,13 +1193,50 @@ router.post('/update-token', async (req, res) => {
         }
 
         if (!imei || !fcmToken) {
-            return res.status(400).json({ success: false, message: 'imei and fcmToken are required' });
+            return res.status(400).json({ success: false, code: 'MISSING_FIELDS', message: 'imei and fcmToken are required' });
         }
-        const device = await Device.findOneAndUpdate({ imei }, { fcmToken }, { new: true });
-        if (!device) return res.status(404).json({ success: false, message: 'Device not found' });
-        res.json({ success: true, message: 'Device FCM token updated' });
+
+        // A junk string would flip the control panel to "Token Active" while
+        // every push fails, so reject it here with a reason.
+        if (!isValidFcmToken(fcmToken)) {
+            return res.status(400).json({
+                success: false,
+                code: 'INVALID_TOKEN',
+                message: 'Malformed FCM token — the phone must send the raw Firebase registration token.'
+            });
+        }
+
+        const device = await findDeviceByImei(imei, '_id imei imei2 shopkeeper fcmToken');
+        if (!device) {
+            console.warn(`[FCM] update-token: no device registered for IMEI "${imei}" — token NOT saved`);
+            return res.status(404).json({
+                success: false,
+                code: 'IMEI_NOT_REGISTERED',
+                message: `No device is registered with IMEI ${imei}. Check the IMEI saved at registration (both slots are searched).`
+            });
+        }
+
+        if (device.fcmToken === fcmToken) {
+            return res.json({ success: true, tokenSaved: true, unchanged: true });
+        }
+
+        const rotated = Boolean(device.fcmToken);
+        device.fcmToken = fcmToken;
+        await device.save();
+
+        console.log(`[FCM] Token ${rotated ? 'rotated' : 'saved'} for IMEI ${device.imei} (phone said ${imei})`);
+        logActivity({
+            imei: device.imei,
+            shopkeeperId: device.shopkeeper,
+            action: 'fcm_token_update',
+            details: rotated ? 'FCM token rotated by device' : 'FCM token synced by device',
+            performedBy: 'device'
+        });
+
+        res.json({ success: true, tokenSaved: true, matchedBy: device.imei === imei ? 'imei' : 'other-slot' });
     } catch (err) {
-        res.status(500).json({ success: false, message: 'Server error' });
+        console.error('update-token error:', err);
+        res.status(500).json({ success: false, code: 'SERVER_ERROR', message: 'Server error' });
     }
 });
 
@@ -1445,15 +1521,21 @@ router.post('/:imei/heartbeat', async (req, res) => {
             update.fcmToken = req.body.fcmToken.trim();
         }
 
-        const device = await Device.findOneAndUpdate(
-            { imei },
+        // Resolve the handset first: the phone reports a clean IMEI while the
+        // stored one may be slot-2 or carry stray whitespace. A blind
+        // findOneAndUpdate({imei}) would 404 forever in that case and the token
+        // below would never be written.
+        const target = await findDeviceByImei(imei, '_id imei');
+        if (!target) {
+            console.warn(`[Heartbeat] No device registered for IMEI "${imei}"`);
+            return res.status(404).json({ success: false, code: 'IMEI_NOT_REGISTERED', message: 'Device not found' });
+        }
+
+        const device = await Device.findByIdAndUpdate(
+            target._id,
             update,
             { new: true }
         ).select('status controls appRestrictions isDeregistered fcmToken');
-
-        if (!device) {
-            return res.status(404).json({ success: false, message: 'Device not found' });
-        }
 
         res.json({
             success: true,
